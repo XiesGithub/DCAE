@@ -1,0 +1,20 @@
+{
+  "name": "usod_0067/S01",
+  "dataset": "~/DiffEIC2/dataset/USOD",
+  "checkpoint": "weight/mse_0.0067.pth",
+  "checkpoint_sha256": "9c8896b7f86286dbf5492fa7335b706657672817a7949b05263f681164177584",
+  "train_count": 8204,
+  "valid_count": 2051,
+  "selection_count": 412,
+  "seed": 0,
+  "lmbda": 0.0067,
+  "batch_size": 8,
+  "crop": 256,
+  "workers": 4,
+  "learning_rate": 1e-5,
+  "aux_learning_rate": 1e-3,
+  "clip_max_norm": 1.0,
+  "epochs": 10,
+  "milestones": [8],
+  "gamma": 0.1
+}

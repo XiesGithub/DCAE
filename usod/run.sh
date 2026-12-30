@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# From the repository root: tmux new-session -d -s dcae_s01 -c "$PWD" 'bash usod/run.sh --bark'
+set -eo pipefail
+cd "$(dirname "$0")/.."
+out=runs/usod_0067/S01
+args=()
+while (($#)); do
+    case "$1" in
+        --out) out="${2:?missing --out directory}"; shift 2 ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+mkdir -p "$out"
+exec 9>"$out/run.lock"
+flock -n 9 || { echo "Already running in $out" >&2; exit 1; }
+exec >>"$out/run.log" 2>&1
+date -Is
+source "${CONDA_BASE:-$HOME/anaconda3}/etc/profile.d/conda.sh"
+conda activate DCAE
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THREADS=1
+# This environment ships a compatible NumPy wheel alongside site-packages.
+if [[ -d "$CONDA_PREFIX/lib/dcae-runtime" ]]; then
+    export PYTHONPATH="$CONDA_PREFIX/lib/dcae-runtime${PYTHONPATH:+:$PYTHONPATH}"
+fi
+exec python -u -m usod.run --out "$out" "${args[@]}"
