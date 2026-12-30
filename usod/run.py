@@ -129,6 +129,31 @@ def finish(send, before, best, after):
     )
 
 
+def environment():
+    return dict(
+        python=platform.python_version(),
+        numpy=np.__version__,
+        cuda=torch.version.cuda,
+        gpu=torch.cuda.get_device_name(),
+        visible=os.environ.get("CUDA_VISIBLE_DEVICES"),
+        packages={
+            p: version(p)
+            for p in ("torch", "torchvision", "compressai", "pytorch-msssim", "timm", "Pillow")
+        },
+        git_head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        sources={
+            str(p): sha256(p)
+            for p in [
+                *sorted(Path("usod").glob("*.py")),
+                Path("usod/run.sh"),
+                *sorted(Path("models").glob("*.py")),
+                Path("train.py"),
+                Path("compress_and_decompress.py"),
+            ]
+        },
+    )
+
+
 def run(args):
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -154,28 +179,7 @@ def run(args):
             raise RuntimeError("Select exactly one GPU using CUDA_VISIBLE_DEVICES")
         if sha256(cfg["checkpoint"]) != cfg["checkpoint_sha256"]:
             raise ValueError("Official weights differ from S01")
-        env = dict(
-            python=platform.python_version(),
-            numpy=np.__version__,
-            cuda=torch.version.cuda,
-            gpu=torch.cuda.get_device_name(),
-            visible=os.environ.get("CUDA_VISIBLE_DEVICES"),
-            packages={
-                p: version(p)
-                for p in ("torch", "torchvision", "compressai", "pytorch-msssim", "timm", "Pillow")
-            },
-            git_head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-            sources={
-                str(p): sha256(p)
-                for p in [
-                    *sorted(Path("usod").glob("*.py")),
-                    Path("usod/run.sh"),
-                    Path("models/dcae.py"),
-                    Path("train.py"),
-                    Path("compress_and_decompress.py"),
-                ]
-            },
-        )
+        env = environment()
         write_json(out / "environment.json", env)
         groups = split_train(cfg, out)
         stage = "before"

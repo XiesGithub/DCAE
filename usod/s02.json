@@ -1,0 +1,22 @@
+{
+  "name": "usod_0067/S02",
+  "dataset": "~/DiffEIC2/dataset/USOD",
+  "checkpoint": "runs/usod_0067/S01/best.pth",
+  "checkpoint_sha256": "e62e5ab3ae241fd1742ec12f9d9bf1b466e61b05b59f7d05aaa37fcbd9817ea0",
+  "train_count": 8204,
+  "valid_count": 2051,
+  "selection_count": 412,
+  "seed": 0,
+  "lmbda": 0.0067,
+  "batch_size": 8,
+  "crop": 256,
+  "workers": 4,
+  "learning_rate": 0.0005,
+  "clip_max_norm": 1.0,
+  "epochs": 10,
+  "milestones": [8],
+  "gamma": 0.1,
+  "physics_head": true,
+  "query_film": true,
+  "physics_weight": 0.01
+}

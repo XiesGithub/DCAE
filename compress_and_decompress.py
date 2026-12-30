@@ -167,19 +167,14 @@ def main(argv):
         device = 'cpu'
     
     base_path = args.save_path
-    net = DCAE()
-    net = net.to(device)
-    net.eval()
-    
-    dictory = {}
-    if args.checkpoint:  
+    if args.checkpoint:
         print("Loading", args.checkpoint)
-        checkpoint = torch.load(args.checkpoint, map_location=device)
-        for k, v in checkpoint["state_dict"].items():
-            dictory[k.replace("module.", "")] = v
-        net.load_state_dict(dictory)
-        
-    net.update()
+        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        net = DCAE.from_state_dict(checkpoint["state_dict"])
+    else:
+        net = DCAE()
+    net = net.to(device).eval()
+    net.update(force=net.physics_head is not None)
     if args.mode == "compress":
         for img_name in img_list:    
             with torch.no_grad():

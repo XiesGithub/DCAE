@@ -2,14 +2,18 @@
 # From the repository root: tmux new-session -d -s dcae_s01 -c "$PWD" 'bash usod/run.sh --bark'
 set -eo pipefail
 cd "$(dirname "$0")/.."
-out=runs/usod_0067/S01
+out=
+module=usod.run
+default_out=runs/usod_0067/S01
 args=()
 while (($#)); do
     case "$1" in
+        --s02) module=usod.s02; default_out=runs/usod_0067/S02; shift ;;
         --out) out="${2:?missing --out directory}"; shift 2 ;;
         *) args+=("$1"); shift ;;
     esac
 done
+out="${out:-$default_out}"
 mkdir -p "$out"
 exec 9>"$out/run.lock"
 flock -n 9 || { echo "Already running in $out" >&2; exit 1; }
@@ -22,4 +26,4 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THR
 if [[ -d "$CONDA_PREFIX/lib/dcae-runtime" ]]; then
     export PYTHONPATH="$CONDA_PREFIX/lib/dcae-runtime${PYTHONPATH:+:$PYTHONPATH}"
 fi
-exec python -u -m usod.run --out "$out" "${args[@]}"
+exec python -u -m "$module" --out "$out" "${args[@]}"

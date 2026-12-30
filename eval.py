@@ -98,10 +98,6 @@ def main(argv):
     else:
         device = 'cpu'
         
-    net = DCAE()
-    net = net.to(device)
-    net.eval()
-    
     count = 0
     PSNR = 0
     Bit_rate = 0
@@ -111,17 +107,16 @@ def main(argv):
     decode_time = 0
     ave_flops = 0
     encoder_time = 0
-    dictory = {}
-    
-    if args.checkpoint:  
+    if args.checkpoint:
         print("Loading", args.checkpoint)
-        checkpoint = torch.load(args.checkpoint, map_location=device)
-        for k, v in checkpoint["state_dict"].items():
-            dictory[k.replace("module.", "")] = v
-        net.load_state_dict(dictory)
-        
+        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        net = DCAE.from_state_dict(checkpoint["state_dict"])
+    else:
+        net = DCAE()
+    net = net.to(device).eval()
+
     if args.real:
-        net.update()
+        net.update(force=net.physics_head is not None)
         for img_name in img_list:
             img_path = os.path.join(path, img_name)
             img = transforms.ToTensor()(Image.open(img_path).convert('RGB')).to(device)

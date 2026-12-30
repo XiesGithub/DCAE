@@ -45,11 +45,8 @@ def images(cfg, split):
 
 def load_model(path):
     state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    weights = {key.removeprefix("module."): tensor for key, tensor in state["state_dict"].items()}
-    if len(weights) != len(state["state_dict"]):
-        raise ValueError("Duplicate parameter after removing module prefix")
-    model = DCAE()
-    model.load_state_dict(weights, strict=True)
+    weights = state["state_dict"]
+    model = DCAE.from_state_dict(weights)
     print(
         f"Strict load {path}, epoch={state.get('epoch')}, keys={len(weights)}, "
         f"parameters={sum(p.numel() for p in model.parameters())}"
