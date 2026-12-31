@@ -1,0 +1,44 @@
+{
+  "name": "usod_0067/S04",
+  "dataset": "~/DiffEIC2/dataset/USOD",
+  "checkpoint": "runs/usod_0067/S01/best.pth",
+  "checkpoint_sha256": "e62e5ab3ae241fd1742ec12f9d9bf1b466e61b05b59f7d05aaa37fcbd9817ea0",
+  "s02_reference": {
+    "checkpoint": "runs/usod_0067/S02/best.pth",
+    "checkpoint_sha256": "c9e915f5313cfcba0cc27aaa49ec22bc388b4feb84237ca28f80a23a826264f1"
+  },
+  "s03_reference": {
+    "checkpoint": "runs/usod_0067/S03/best.pth",
+    "checkpoint_sha256": "3ca9cb9c1b476920bd479698b77850a45874922a47ba162fa8bde64b1a825396"
+  },
+  "label_cache": "runs/usod_0067/S02/labels",
+  "train_count": 8204,
+  "valid_count": 2051,
+  "selection_count": 412,
+  "seed": 0,
+  "lmbda": 0.0067,
+  "batch_size": 8,
+  "crop": 256,
+  "workers": 4,
+  "clip_max_norm": 1.0,
+  "epochs": 10,
+  "milestones": [8],
+  "gamma": 0.1,
+  "physics_weight": 0.01,
+  "arms": {
+    "S04": {"query_film": true, "dictionary_film": true},
+    "control": {"query_film": false, "dictionary_film": false}
+  },
+  "groups": {
+    "physics_head": {"start": 1, "lr": 0.00005},
+    "query_film": {"start": 1, "lr": 0.0001},
+    "dictionary_film": {"start": 1, "lr": 0.0001},
+    "retrieval": {"start": 1, "lr": 0.000003},
+    "attention": {"start": 2, "lr": 0.000003},
+    "conditional": {"start": 2, "lr": 0.000003},
+    "hyper_decoder": {"start": 2, "lr": 0.000002},
+    "hyper_encoder": {"start": 4, "lr": 0.000001},
+    "bottleneck": {"start": 4, "lr": 0.000003}
+  },
+  "aux_learning_rate": 0.001
+}

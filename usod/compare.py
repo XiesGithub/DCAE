@@ -63,14 +63,19 @@ def _paired_ci95(before_dir, after_dir, delta, bootstrap):
     ])
     if not np.allclose(differences.mean(axis=0), [delta[k] for k in METRICS], atol=1e-12, rtol=0):
         raise ValueError("Per-image differences disagree with the codec summaries")
+    return _bootstrap_ci95(differences, METRICS, bootstrap)
+
+
+def _bootstrap_ci95(differences, metrics, bootstrap):
+    """Bootstrap per-image deltas, keeping paired observations together."""
     rng = np.random.default_rng(bootstrap["seed"])
-    means = np.empty((bootstrap["resamples"], len(METRICS)))
+    means = np.empty((bootstrap["resamples"], len(metrics)))
     for start in range(0, len(means), 100):
         batch = means[start:start + 100]
-        indexes = rng.integers(len(old), size=(len(batch), len(old)))
+        indexes = rng.integers(len(differences), size=(len(batch), len(differences)))
         batch[:] = differences[indexes].mean(axis=1)
     bounds = np.percentile(means, [2.5, 97.5], axis=0)
-    return dict(zip(METRICS, bounds.T.tolist()))
+    return dict(zip(metrics, bounds.T.tolist()))
 
 
 def compare_s03(out, reference_dirs, summaries, best):

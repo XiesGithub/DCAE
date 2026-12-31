@@ -25,7 +25,7 @@ def bark_key():
     raise ValueError("Missing Bark key")
 
 
-def notify(out, event, title, body):
+def notify(out, event, title, body, *, stage="S01"):
     log = out / "bark.jsonl"
     if log.exists() and any(
         r["event"] == event and r["accepted"] for r in map(json.loads, log.read_text().splitlines())
@@ -35,7 +35,7 @@ def notify(out, event, title, body):
         time.sleep(delay)
         entry = dict(time=datetime.now().astimezone().isoformat(), event=event, accepted=False)
         try:
-            parts = [bark_key(), "DCAE S01 " + title, body]
+            parts = [bark_key(), f"DCAE {stage} " + title, body]
             url = "https://api.day.app/" + "/".join(quote(p, safe="") for p in parts)
             with requests.Session() as client:
                 client.trust_env = False
