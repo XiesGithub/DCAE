@@ -60,7 +60,7 @@ def round_trip(model, path, out):
         x = to_tensor(image.convert("RGB")).unsqueeze(0).cuda()
     h, w = x.shape[-2:]
     padded, padding = codec.pad(x, 128)
-    encoded = model.compress(padded)
+    encoded = model.compress(padded, padding=padding)
     codec.save_bin(encoded["strings"], (h, w), path.name, out)
     stream = out / "bin" / path.with_suffix(".bin").name
     strings, shape, decoded_padding = codec.read_bin(stream)

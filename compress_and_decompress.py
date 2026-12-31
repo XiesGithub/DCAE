@@ -174,7 +174,7 @@ def main(argv):
     else:
         net = DCAE()
     net = net.to(device).eval()
-    net.update(force=net.physics_head is not None)
+    net.update(force=net.physics_head is not None or net.use_spectral_attention)
     if args.mode == "compress":
         for img_name in img_list:    
             with torch.no_grad():
@@ -184,7 +184,7 @@ def main(argv):
                 x_size = x.size()[-2:]
                 x_padded, padding = pad(x, p)
                 x_padded.to(device)
-                out_enc = net.compress(x_padded)
+                out_enc = net.compress(x_padded, padding=padding)
                 save_bin(out_enc["strings"], x_size, img_name, base_path)
 
     elif args.mode == "decompress":

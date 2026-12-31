@@ -116,7 +116,7 @@ def main(argv):
     net = net.to(device).eval()
 
     if args.real:
-        net.update(force=net.physics_head is not None)
+        net.update(force=net.physics_head is not None or net.use_spectral_attention)
         for img_name in img_list:
             img_path = os.path.join(path, img_name)
             img = transforms.ToTensor()(Image.open(img_path).convert('RGB')).to(device)
@@ -129,7 +129,7 @@ def main(argv):
                 if args.cuda:
                     torch.cuda.synchronize()
                 s = time.time()
-                out_enc = net.compress(x_padded)
+                out_enc = net.compress(x_padded, padding=padding)
                 if args.cuda:
                     torch.cuda.synchronize()
                 e = time.time()
@@ -177,7 +177,7 @@ def main(argv):
                 if args.cuda:
                     torch.cuda.synchronize()
                 s = time.time()
-                out_net = net.forward(x_padded)
+                out_net = net(x_padded, padding=padding)
                 if args.cuda:
                     torch.cuda.synchronize()
                 e = time.time()

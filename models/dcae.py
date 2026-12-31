@@ -26,6 +26,7 @@ import os
 import matplotlib.pyplot as plt
 
 from .physics import DictionaryFiLM, PhysicsHead, QueryFiLM
+from .spectral import SpectralAttention
 
 SCALES_MIN = 0.11
 SCALES_MAX = 256
@@ -535,7 +536,7 @@ class MutiScaleDictionaryCrossAttentionGLU(nn.Module):
 class DCAE(CompressionModel):
     def __init__(self, head_dim=[8, 16, 32, 32, 16, 8], drop_path_rate=0, N=192, M=320,
                  num_slices=5, max_support_slices=5, physics_head=False, query_film=False,
-                 dictionary_film=False, **kwargs):
+                 dictionary_film=False, spectral_attention=False, **kwargs):
         super().__init__() 
         self.head_dim = head_dim
         self.window_size = 8
@@ -649,6 +650,25 @@ class DCAE(CompressionModel):
             raise ValueError("Query and dictionary FiLM require a physics head")
         if physics_head:
             self.add_physics(query_film=query_film, dictionary_film=dictionary_film)
+        self.spectral_attention = None
+        self.use_spectral_attention = False
+        if spectral_attention:
+            self.add_spectral_attention()
+
+    def add_spectral_attention(self):
+        """Attach after strict baseline loading without renumbering g_a."""
+        if self.spectral_attention is not None:
+            raise ValueError("Spectral attention already initialized")
+        self.spectral_attention = SpectralAttention(self.g_a[0].conv.out_channels)
+        self.use_spectral_attention = True
+
+    def _analysis(self, x, padding):
+        if not self.use_spectral_attention:
+            return self.g_a(x)
+        features = self.spectral_attention(x, self.g_a[0](x), padding)
+        for i in range(1, len(self.g_a)):
+            features = self.g_a[i](features)
+        return features
 
     def add_physics(self, *, query_film=True, dictionary_film=False):
         """Attach after strictly loading a baseline, before moving to the GPU."""
@@ -695,10 +715,10 @@ class DCAE(CompressionModel):
         updated |= super().update(force=force)
         return updated
     
-    def forward(self, x):
+    def forward(self, x, padding=None):
         b = x.size(0)
         dt = self.dt.repeat([b, 1, 1])
-        y = self.g_a(x)
+        y = self._analysis(x, padding)
         y_shape = y.shape[2:]
         
         z = self.h_a(y)
@@ -763,14 +783,15 @@ class DCAE(CompressionModel):
             physics_head=any(k.startswith("physics_head.") for k in weights),
             query_film=any(k.startswith("query_film.") for k in weights),
             dictionary_film=any(k.startswith("dictionary_film.") for k in weights),
+            spectral_attention=any(k.startswith("spectral_attention.") for k in weights),
         )
         net.load_state_dict(weights, strict=True)
         return net
 
-    def compress(self, x):
+    def compress(self, x, padding=None):
         b = x.size(0)
         dt = self.dt.repeat([b, 1, 1])
-        y = self.g_a(x)
+        y = self._analysis(x, padding)
         y_shape = y.shape[2:]
 
         z = self.h_a(y)

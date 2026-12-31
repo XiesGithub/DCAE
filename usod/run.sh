@@ -11,6 +11,7 @@ while (($#)); do
         --s02) module=usod.s02; default_out=runs/usod_0067/S02; shift ;;
         --s03) module=usod.s02; default_out=runs/usod_0067/S03; args+=(--config usod/s03.json); shift ;;
         --s04) module=usod.s04; default_out=runs/usod_0067/S04; shift ;;
+        --s05) module=usod.s05; default_out=runs/usod_0067/S05; shift ;;
         --out) out="${2:?missing --out directory}"; shift 2 ;;
         *) args+=("$1"); shift ;;
     esac
