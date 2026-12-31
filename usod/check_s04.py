@@ -7,7 +7,39 @@ from PIL import Image
 from torchvision.transforms.functional import to_tensor
 
 from models import DCAE
+from models.dcae import MutiScaleDictionaryCrossAttentionGLU, WMSA
+from models.spectral import SpectralAttention
 from usod.codec import codec
+
+
+def _forward_macs(model, padded, padding):
+    """Count dense products during a required forward check, excluding pointwise ops."""
+    total = 0
+
+    def count(module, args, output):
+        nonlocal total
+        if isinstance(module, torch.nn.Conv2d):
+            total += output.numel() * module.weight[0].numel()
+        elif isinstance(module, torch.nn.ConvTranspose2d):
+            total += args[0].numel() * module.weight[0].numel()
+        elif isinstance(module, torch.nn.Linear):
+            total += output.numel() * module.in_features
+        elif isinstance(module, WMSA):
+            total += 2 * args[0].numel() * module.window_size ** 2
+        elif isinstance(module, MutiScaleDictionaryCrossAttentionGLU):
+            b, _, h, w = args[0].shape
+            total += 2 * b * h * w * module.k.out_features * args[1].shape[1]
+        elif isinstance(module, SpectralAttention):
+            left, right, top, bottom = padding
+            h = (padded.size(-2) - bottom) // 2 - (top + 1) // 2
+            w = (padded.size(-1) - right) // 2 - (left + 1) // 2
+            total += output.size(0) * output.size(1) * 3 * (h * w + 1)
+
+    with ExitStack() as stack:
+        for layer in model.modules():
+            stack.callback(layer.register_forward_hook(count).remove)
+        pred = model(padded, padding=padding)
+    return pred, total
 
 
 def _trace(net, stack, calls):
@@ -26,15 +58,20 @@ def _trace(net, stack, calls):
 
 
 @torch.no_grad()
-def check_codec(model, path, out, *, references=None):
-    """Run the current setting, or all four switches on the merged initial weights."""
+def check_codec(model, path, out, *, references=None, all_switches=False):
+    """Test one setting, the four S04 routes or the eight S06 routes on one file."""
     with Image.open(path) as image:
         rgb = to_tensor(image.convert("RGB"))[None].to(model.dt.device)
     padded, padding = codec.pad(rgb, 128)
     filename = path.with_suffix(".bin").name
     flags = ("use_physics_head", "use_query_film", "use_dictionary_film")
+    spectral = model.use_spectral_attention
     current = tuple(getattr(model, key) for key in flags)
     modes = {"joint" if current[0] else "control": current}
+    if all_switches:
+        if not (spectral and all(current)) or references is not None:
+            raise ValueError("Expected a complete three-module model")
+        modes = {f"{i:03b}": (bool(i & 3), bool(i & 2), bool(i & 1)) for i in range(8)}
     if references is not None:
         if not all(current):
             raise ValueError("Expected both adapters on the merged model")
@@ -53,16 +90,25 @@ def check_codec(model, path, out, *, references=None):
         matmul.allow_tf32 = False
         for key, value in zip(flags, current):
             stack.callback(setattr, model, key, value)
+        stack.callback(setattr, model, "use_spectral_attention", spectral)
         for module in model.modules():
             stack.callback(setattr, module, "training", module.training)
         decoder = DCAE.from_state_dict(model.state_dict()).to(model.dt.device)
+        decoder.use_spectral_attention = False
         calls = {}
+        attention = []
         for net in (model, decoder):
             net.eval()
             net.update(force=True)
             _trace(net, stack, calls)
+            if net.spectral_attention is not None:
+                stack.callback(net.spectral_attention.register_forward_hook(
+                    lambda module, args, output: attention.append(output)
+                ).remove)
 
         for mode, setting in modes.items():
+            if all_switches:
+                model.use_spectral_attention = mode[0] == "1"
             for net in (model, decoder):
                 for key, value in zip(flags, setting):
                     setattr(net, key, value)
@@ -73,12 +119,15 @@ def check_codec(model, path, out, *, references=None):
                     expected.add(f"query_film.{i}")
                 if dictionary:
                     expected.add(f"dictionary_film.{i}")
-            pred = model(padded)
+            if all_switches:
+                pred, macs = _forward_macs(model, padded, padding)
+            else:
+                pred = model(padded, padding=padding)
             if calls.keys() != expected:
                 raise RuntimeError(f"Incorrect adapter calls in {mode}: {calls.keys()}")
             trace = calls.copy()
             calls.clear()
-            encoded = model.compress(padded)
+            encoded = model.compress(padded, padding=padding)
             torch.testing.assert_close(calls, trace, atol=0, rtol=0)
             calls.clear()
             folder = out / mode
@@ -90,11 +139,30 @@ def check_codec(model, path, out, *, references=None):
                     or pad != padding or min(sizes) == 0 or stream.stat().st_size != 12 + sum(sizes)):
                 raise ValueError(f"Invalid y/z round trip for {stream}")
             decoded = decoder.decompress(strings, shape)["x_hat"]
+            if len(attention) != 2 * int(model.use_spectral_attention):
+                raise ValueError(f"Incorrect encoder-only attention calls in {mode}")
+            if attention:
+                torch.testing.assert_close(attention[0], attention[1], atol=0, rtol=0)
+                attention.clear()
             torch.testing.assert_close(calls, trace, atol=0, rtol=0)
             calls.clear()
             torch.testing.assert_close(decoded, pred["x_hat"].clamp(0, 1), atol=0, rtol=0)
             record = dict(y_bytes=sizes[0], z_bytes=sizes[1], exact_decode=True,
                           identical_calls_per_path=sorted(trace))
+            if all_switches:
+                record.update(macs=macs, padded_hw=list(padded.shape[-2:]))
+                if mode.endswith("00"):
+                    z_string = strings[1]
+                    means.clear()
+                if strings[1] != z_string or any(
+                    torch.equal(pred["para"]["means"], previous) for previous in means.values()
+                ):
+                    raise ValueError(f"Unexpected FiLM effect on z or conditional means in {mode}")
+                means[mode] = pred["para"]["means"]
+                if mode == "011":
+                    off_y = pred["para"]["y"]
+                if mode == "111" and torch.equal(off_y, pred["para"]["y"]):
+                    raise ValueError("Spectral attention has no effect on the analysis latent")
             if references is not None:
                 if strings[1] != baseline_z:
                     raise ValueError(f"Initial z differs from S01 in {mode}")

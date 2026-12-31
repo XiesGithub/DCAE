@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import time
@@ -15,24 +14,9 @@ from torchvision.transforms.functional import to_pil_image, to_tensor
 
 import compress_and_decompress as codec
 from models import DCAE
+from usod.records import sha256, write_json
 
 METRICS = ("bpp", "psnr", "ms_ssim")
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as source:
-        for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def write_json(path, obj):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
-    )
-    tmp.replace(path)
 
 
 def images(cfg, split):
@@ -55,12 +39,19 @@ def load_model(path):
 
 
 @torch.no_grad()
-def round_trip(model, path, out):
+def round_trip(model, path, out, *, timed=False):
     with Image.open(path) as image:
         x = to_tensor(image.convert("RGB")).unsqueeze(0).cuda()
     h, w = x.shape[-2:]
     padded, padding = codec.pad(x, 128)
+    timings = {}
+    if timed:
+        torch.cuda.synchronize()
+        start = time.perf_counter()
     encoded = model.compress(padded, padding=padding)
+    if timed:
+        torch.cuda.synchronize()
+        timings["encode_ms"] = 1000 * (time.perf_counter() - start)
     codec.save_bin(encoded["strings"], (h, w), path.name, out)
     stream = out / "bin" / path.with_suffix(".bin").name
     strings, shape, decoded_padding = codec.read_bin(stream)
@@ -72,7 +63,14 @@ def round_trip(model, path, out):
         or size != 12 + sum(len(s[0]) for s in strings)
     ):
         raise ValueError(f"Invalid bitstream round trip for {path}")
-    decoded = codec.crop(model.decompress(strings, shape)["x_hat"], decoded_padding)
+    if timed:
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+    decoded = model.decompress(strings, shape)["x_hat"]
+    if timed:
+        torch.cuda.synchronize()
+        timings["decode_ms"] = 1000 * (time.perf_counter() - start)
+    decoded = codec.crop(decoded, decoded_padding)
     if decoded.shape != x.shape or not torch.isfinite(decoded).all():
         raise ValueError(f"Invalid decoded RGB for {path}")
     # Match the existing USOD records: uint8 truncation before RGB metrics.
@@ -88,10 +86,11 @@ def round_trip(model, path, out):
         bpp=8 * size / (h * w),
         psnr=-10 * math.log10(mse),
         ms_ssim=ms_ssim(x, y, data_range=1).item(),
+        **timings,
     )
 
 
-def evaluate(cfg, checkpoint, out, *, pretrained):
+def evaluate(cfg, checkpoint, out, *, pretrained, timed=False):
     paths = images(cfg, "valid")
     digest = sha256(checkpoint)
     if pretrained and digest != cfg["checkpoint_sha256"]:
@@ -100,7 +99,8 @@ def evaluate(cfg, checkpoint, out, *, pretrained):
     if summary_path.exists():
         # Reuse an interrupted run's complete evaluation only for the same weights.
         summary = json.loads(summary_path.read_text())
-        if summary["checkpoint_sha256"] == digest and summary["successful"] == len(paths):
+        if (summary["checkpoint_sha256"] == digest and summary["successful"] == len(paths)
+                and (not timed or {"encode_ms", "decode_ms", "parameters"} <= summary.keys())):
             return summary
         raise FileExistsError(f"Choose a new output directory for {checkpoint}")
     torch.set_num_threads(1)
@@ -112,14 +112,16 @@ def evaluate(cfg, checkpoint, out, *, pretrained):
     (out / "reconstructed_images").mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     totals = dict.fromkeys(METRICS, 0.0)
+    if timed:
+        totals.update(encode_ms=0., decode_ms=0.)
     with (out / "metrics_per_image.csv").open("w", newline="") as f:
         for i, path in enumerate(paths, start=1):
-            row = round_trip(model, path, out)
+            row = round_trip(model, path, out, timed=timed)
             if i == 1:
                 writer = csv.DictWriter(f, fieldnames=list(row))
                 writer.writeheader()
                 print(row)
-            for key in METRICS:
+            for key in totals:
                 if not math.isfinite(row[key]):
                     raise ValueError(f"Invalid {key} for {path}")
                 totals[key] += row[key]
@@ -136,6 +138,8 @@ def evaluate(cfg, checkpoint, out, *, pretrained):
         elapsed_seconds=time.monotonic() - start,
         **{k: v / len(paths) for k, v in totals.items()},
     )
+    if timed:
+        summary["parameters"] = sum(p.numel() for p in model.parameters())
     write_json(summary_path, summary)
     print(summary)
     return summary

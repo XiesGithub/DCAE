@@ -1,9 +1,6 @@
 """Train S02 or S03 from S01 and compare selected models on actual files."""
 
 import argparse
-import json
-import os
-from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -13,17 +10,8 @@ from usod.compare import compare, compare_s03
 from usod.distill import fit
 from usod.finetune import split_train
 from usod.labels import prepare
+from usod.records import read, status
 from usod.run import environment, verify_evaluation
-
-
-def status(out, stage):
-    now = datetime.now().astimezone().isoformat(timespec="seconds")
-    write_json(out / "status.json", dict(stage=stage, updated=now, pid=os.getpid()))
-    print(now, stage)
-
-
-def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def verify_references(cfg, out, groups):

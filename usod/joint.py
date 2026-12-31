@@ -1,4 +1,4 @@
-"""S04 warm start and paired progressive training of the DCAE entropy model."""
+"""Paired progressive training for the entropy model (S04) and full codec (S06)."""
 
 import math
 import random
@@ -43,8 +43,10 @@ def build(cfg, *, query_film, dictionary_film):
     return model
 
 
-def parameter_group(name):
+def parameter_group(name, *, full=False):
     root = name.split(".")[0]
+    if full and root in ("g_a", "g_s", "lrp_transforms", "spectral_attention"):
+        return root
     if root in ("g_a", "g_s", "lrp_transforms", "gaussian_conditional"):
         return None
     if root in ("physics_head", "query_film", "dictionary_film"):
@@ -68,9 +70,11 @@ def optimizers(model, cfg):
     params = {}
     model.requires_grad_(False)
     for name, p in model.named_parameters():
-        group = parameter_group(name)
+        group = parameter_group(name, full=cfg.get("full_model", False))
         if group:
             params.setdefault(group, []).append(p)
+        elif cfg.get("full_model"):
+            raise ValueError(f"Missing optimizer group for {name}")
     aux = torch.optim.Adam(params.pop("aux"), lr=cfg["aux_learning_rate"])
     main = torch.optim.Adam([
         dict(name=k, params=ps, lr=cfg["groups"][k]["lr"]) for k, ps in params.items()
@@ -95,6 +99,10 @@ def begin_epoch(model, main, cfg, epoch):
     # Noise gives a z-rate gradient to h_a. The decoded context still uses STE.
     model.entropy_bottleneck.train("hyper_encoder" in rates or "bottleneck" in rates)
     model.entropy_bottleneck.quantiles.requires_grad_("bottleneck" in rates)
+    if cfg.get("full_model") and epoch >= cfg["select_from"]:
+        model.train()
+        if not all(p.requires_grad for p in model.parameters()):
+            raise ValueError("Full-model selection requested while parameters are still frozen")
     return rates
 
 
@@ -136,31 +144,36 @@ def training_mode():
     torch.backends.cuda.matmul.allow_tf32 = False
 
 
-def fit(cfg, out, groups, arm, on_start):
+def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None):
     training_mode()
     out.mkdir(parents=True, exist_ok=True)
     latest = out / "latest.pth"
     switches = cfg["arms"][arm]
     state = read_checkpoint(latest) if latest.exists() else None
     if state and (state["config"] != cfg or state["arm"] != arm):
-        raise ValueError("Different S04 run or configuration")
-    model = (DCAE.from_state_dict(state["state_dict"]) if state else build(cfg, **switches)).cuda()
+        raise ValueError("Different run or configuration")
+    model = (DCAE.from_state_dict(state["state_dict"]) if state else initialize(cfg, **switches)).cuda()
     main, aux = optimizers(model, cfg)
     history = []
+    select_from = cfg.get("select_from", 1)
+    if not 1 <= select_from <= cfg["epochs"]:
+        raise ValueError("Invalid first selection epoch")
     if state:
         main.load_state_dict(state["optimizer"])
         aux.load_state_dict(state["aux_optimizer"])
         history = state["history"]
         write_json(out / "history.json", history)
+    eligible = history[select_from - 1:]
+    if eligible:
         # latest is written first. Recover a best-file write interrupted by a restart.
-        selected = min(history, key=lambda r: r["selection"]["loss"])
+        selected = min(eligible, key=lambda r: r["selection"]["loss"])
         best_path = out / "best.pth"
         if not best_path.exists() or read_checkpoint(best_path)["epoch"] != selected["epoch"]:
             if state["epoch"] != selected["epoch"]:
                 raise ValueError("Missing earlier best checkpoint")
             save(best_path, {k: state[k] for k in ("epoch", "loss", "state_dict")})
-        del state
-    best_loss = min((r["selection"]["loss"] for r in history), default=math.inf)
+    del state
+    best_loss = min((r["selection"]["loss"] for r in eligible), default=math.inf)
     if model.use_physics_head:
         training = DataLoader(
             LabeledCrops(groups["train"], Path(cfg["label_cache"]), cfg["crop"]),
@@ -176,12 +189,17 @@ def fit(cfg, out, groups, arm, on_start):
         np.random.seed(seed)
         torch.manual_seed(seed)
         rates = begin_epoch(model, main, cfg, epoch)
+        # Interpolate frozen donor weights in epoch one only. Never overwrite
+        # trained weights when restoring an epoch-boundary checkpoint.
+        ramp = transition(cfg, model) if epoch == 1 and transition else None
         count = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(f"{arm} epoch={epoch} trainable={count} lr={rates}")
         torch.cuda.reset_peak_memory_stats()
         start = time.monotonic()
         sums = {}
         for i, batch in enumerate(training, 1):
+            if ramp:
+                ramp((i - 1) / (len(training) - 1) if len(training) > 1 else 1.)
             if model.use_physics_head:
                 batch = [v.cuda(non_blocking=True) for v in batch]
                 size = len(batch[0])
@@ -195,7 +213,7 @@ def fit(cfg, out, groups, arm, on_start):
                 print(f"{arm} epoch={epoch} batch={i}/{len(training)} "
                       f"elapsed={time.monotonic()-start:.1f}s "
                       f"peak_GiB={torch.cuda.max_memory_allocated()/2**30:.2f} {stats}")
-            if i == 1 and epoch == 1 and arm == "S04":
+            if i == 1 and epoch == 1 and arm != "control":
                 torch.cuda.synchronize()
                 on_start(len(training))
         metrics = validate(model, criterion, selection)
@@ -208,11 +226,11 @@ def fit(cfg, out, groups, arm, on_start):
         weights = dict(epoch=epoch, loss=metrics["loss"], state_dict=model.state_dict())
         save(latest, dict(**weights, arm=arm, config=cfg, history=history,
                           optimizer=main.state_dict(), aux_optimizer=aux.state_dict()))
-        if metrics["loss"] < best_loss:
+        if epoch >= select_from and metrics["loss"] < best_loss:
             best_loss = metrics["loss"]
             save(out / "best.pth", weights)
         write_json(out / "history.json", history)
-    return min(history, key=lambda r: r["selection"]["loss"])
+    return min(history[select_from - 1:], key=lambda r: r["selection"]["loss"])
 
 
 @torch.no_grad()

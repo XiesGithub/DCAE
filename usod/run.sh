@@ -12,6 +12,7 @@ while (($#)); do
         --s03) module=usod.s02; default_out=runs/usod_0067/S03; args+=(--config usod/s03.json); shift ;;
         --s04) module=usod.s04; default_out=runs/usod_0067/S04; shift ;;
         --s05) module=usod.s05; default_out=runs/usod_0067/S05; shift ;;
+        --s06) module=usod.s06; default_out=runs/usod_0067/S06; shift ;;
         --out) out="${2:?missing --out directory}"; shift 2 ;;
         *) args+=("$1"); shift ;;
     esac
@@ -25,6 +26,10 @@ date -Is
 source "${CONDA_BASE:-$HOME/anaconda3}/etc/profile.d/conda.sh"
 conda activate DCAE
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THREADS=1
+if [[ "$module" == usod.s06 ]]; then
+    # The S06 gate chooses a GPU after upstream evaluation, before importing torch.
+    export CUDA_VISIBLE_DEVICES="${GPU:-auto}"
+fi
 # This environment ships a compatible NumPy wheel alongside site-packages.
 if [[ -d "$CONDA_PREFIX/lib/dcae-runtime" ]]; then
     export PYTHONPATH="$CONDA_PREFIX/lib/dcae-runtime${PYTHONPATH:+:$PYTHONPATH}"
