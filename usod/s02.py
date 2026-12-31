@@ -1,4 +1,4 @@
-"""Train from S01 and compare the selected checkpoint with its actual-file baseline."""
+"""Train S02 or S03 from S01 and compare selected models on actual files."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from usod.codec import evaluate, sha256, write_json
-from usod.compare import compare
+from usod.compare import compare, compare_s03
 from usod.distill import fit
 from usod.finetune import split_train
 from usod.labels import prepare
@@ -24,6 +24,58 @@ def status(out, stage):
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def verify_references(cfg, out, groups):
+    references = {"S01": cfg}
+    if "s02_reference" in cfg:
+        if cfg["query_film"] or not cfg["dictionary_film"]:
+            raise ValueError("S03 requires dictionary FiLM alone")
+        references["S02"] = cfg["s02_reference"]
+    folders, summaries = {}, {}
+    for name, ref in references.items():
+        folder = Path(ref["checkpoint"]).parent
+        if sha256(ref["checkpoint"]) != ref["checkpoint_sha256"]:
+            raise ValueError(f"{name} checkpoint SHA-256 mismatch")
+        original = read(folder / "config.json")
+        for key in ("lmbda", "seed", "crop", "batch_size", "train_count", "selection_count", "valid_count"):
+            if cfg[key] != original[key]:
+                raise ValueError(f"{name} protocol changed: {key}")
+        if name == "S02" and original["checkpoint_sha256"] != cfg["checkpoint_sha256"]:
+            raise ValueError("S02 did not start from the same S01 checkpoint")
+        for split in groups:
+            manifest = f"{split}.txt"
+            if (out / manifest).read_bytes() != (folder / manifest).read_bytes():
+                raise ValueError(f"{name} split mismatch: {split}")
+        folders[name] = folder / "after"
+        summaries[name] = verify_evaluation(ref["checkpoint_sha256"], folders[name], groups["valid"])
+    return folders, summaries
+
+
+def verify_s03_checkpoint(cfg, out, best):
+    """Audit the selected on-disk model before the full codec evaluation."""
+    options = dict(map_location="cpu", weights_only=True, mmap=True)
+    base = torch.load(cfg["checkpoint"], **options)["state_dict"]
+    checkpoint = torch.load(out / "best.pth", **options)
+    if checkpoint["epoch"] != best["epoch"] or checkpoint["loss"] != best["selection"]["loss"]:
+        raise ValueError("Best checkpoint and selection history disagree")
+    weights = checkpoint["state_dict"]
+    for name, original in base.items():
+        if not torch.equal(original, weights[name]):
+            raise ValueError(f"Changed S01 tensor: {name}")
+    extra = weights.keys() - base.keys()
+    if any(not k.startswith(("physics_head.", "dictionary_film.")) for k in extra):
+        raise ValueError("Unexpected parameters in S03 checkpoint")
+    head = torch.load(out / "physics_head.pth", **options)
+    if any(not torch.equal(v, weights["physics_head." + k]) for k, v in head.items()):
+        raise ValueError("Saved physics head differs from the selected checkpoint")
+    gains = [weights[k] for k in extra if k.startswith("dictionary_film.") and k.endswith(".weight")]
+    if not gains or any(not part.count_nonzero() for w in gains for part in w.chunk(3)):
+        raise ValueError("Inactive dictionary modulation in selected checkpoint")
+    write_json(out / "frozen_check.json", dict(
+        epoch=checkpoint["epoch"], identical_s01_tensors=len(base), identical_head_tensors=len(head),
+        dictionary_slices=len(gains), added_parameters=sum(weights[k].numel() for k in extra),
+    ))
 
 
 def report(out, result):
@@ -54,7 +106,6 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     cfg = read(args.config)
     cache = args.cache or out / "labels"
-    baseline = Path(cfg["checkpoint"]).parent
     config_path = out / "config.json"
     if config_path.exists():
         if not args.resume or read(config_path) != cfg:
@@ -71,25 +122,17 @@ def run(args):
         torch.set_num_threads(1)
         if torch.cuda.device_count() != 1:
             raise RuntimeError("Select exactly one CUDA device")
-        if sha256(cfg["checkpoint"]) != cfg["checkpoint_sha256"]:
-            raise ValueError("S01 checkpoint SHA-256 mismatch")
-        original = read(baseline / "config.json")
-        for key in ("lmbda", "seed", "crop", "batch_size", "train_count", "selection_count", "valid_count"):
-            if cfg[key] != original[key]:
-                raise ValueError(f"S01 protocol changed: {key}")
         env = environment()
         env["cache"] = str(cache)
         write_json(out / "environment.json", env)
         groups = split_train(cfg, out)
-        for split in groups:
-            if (out / f"{split}.txt").read_bytes() != (baseline / f"{split}.txt").read_bytes():
-                raise ValueError(f"S01 split mismatch: {split}")
-        before = verify_evaluation(cfg["checkpoint_sha256"], baseline / "after", groups["valid"])
-        write_json(out / "baseline.json", before)
+        folders, summaries = verify_references(cfg, out, groups)
+        s03 = "S02" in summaries
+        write_json(out / "baseline.json", summaries if s03 else summaries["S01"])
 
         stage = "labels"
         status(out, stage)
-        prepare(groups["train"], cache, cfg["workers"])
+        prepare(groups["train"], cache, cfg["workers"], read_only=s03 and args.cache is not None)
 
         stage = "training"
         status(out, stage)
@@ -97,10 +140,15 @@ def run(args):
         stage = "after"
         status(out, stage)
         torch.cuda.empty_cache()
+        if s03:
+            verify_s03_checkpoint(cfg, out, best)
         evaluate(cfg, out / "best.pth", out / "after", pretrained=False)
         after = verify_evaluation(sha256(out / "best.pth"), out / "after", groups["valid"])
-        result = compare(baseline / "after", out / "after", before, after, best)
-        report(out, result)
+        if s03:
+            result = compare_s03(out, folders, {**summaries, "S03": after}, best)
+        else:
+            result = compare(folders["S01"], out / "after", summaries["S01"], after, best)
+            report(out, result)
         write_json(out / "comparison.json", result)
         print(result)
         status(out, "complete")

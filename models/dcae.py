@@ -25,7 +25,7 @@ import time
 import os
 import matplotlib.pyplot as plt
 
-from .physics import PhysicsHead, QueryFiLM
+from .physics import DictionaryFiLM, PhysicsHead, QueryFiLM
 
 SCALES_MIN = 0.11
 SCALES_MAX = 256
@@ -490,7 +490,7 @@ class MutiScaleDictionaryCrossAttentionGLU(nn.Module):
         self.res_scale_2 = Scale(dict_dim, init_value=1.0)
         self.res_scale_3 = Scale(dict_dim, init_value=1.0)
 
-    def forward(self, x, dt, modulation=None):
+    def forward(self, x, dt, modulation=None, dictionary_modulation=None):
         B, C, H, W = x.size() 
         x = rearrange(x, 'b c h w -> b h w c')
         x = self.x_trans(x)
@@ -509,6 +509,12 @@ class MutiScaleDictionaryCrossAttentionGLU(nn.Module):
         q = rearrange(x, 'b (e c) h w -> b e (h w) c', e=self.head_num)
         dt = self.dict_ln(dt)
         k = self.k(dt)
+        if dictionary_modulation is not None:
+            # DCAE uses the normalized atoms directly as values. Modulate after
+            # LayerNorm and key projection so both branches retain their gains.
+            key_gain, value_gain, value_bias = dictionary_modulation
+            k = k + k * key_gain
+            dt = dt + (dt * value_gain + value_bias)
         k = rearrange(k, 'b n (e c) -> b e n c', e=self.head_num)
         dt = rearrange(dt, 'b n (e c) -> b e n c', e=self.head_num)
         self.scale = self.scale.to(q.device)
@@ -527,7 +533,9 @@ class MutiScaleDictionaryCrossAttentionGLU(nn.Module):
         return output
 
 class DCAE(CompressionModel):
-    def __init__(self, head_dim=[8, 16, 32, 32, 16, 8], drop_path_rate=0, N=192,  M=320, num_slices=5, max_support_slices=5, physics_head=False, query_film=False, **kwargs):
+    def __init__(self, head_dim=[8, 16, 32, 32, 16, 8], drop_path_rate=0, N=192, M=320,
+                 num_slices=5, max_support_slices=5, physics_head=False, query_film=False,
+                 dictionary_film=False, **kwargs):
         super().__init__() 
         self.head_dim = head_dim
         self.window_size = 8
@@ -633,23 +641,30 @@ class DCAE(CompressionModel):
 
         self.physics_head = None
         self.query_film = None
+        self.dictionary_film = None
         self.use_physics_head = False
         self.use_query_film = False
-        if query_film and not physics_head:
-            raise ValueError("Query FiLM requires a physics head")
+        self.use_dictionary_film = False
+        if (query_film or dictionary_film) and not physics_head:
+            raise ValueError("Query and dictionary FiLM require a physics head")
         if physics_head:
-            self.add_physics(query_film=query_film)
+            self.add_physics(query_film=query_film, dictionary_film=dictionary_film)
 
-    def add_physics(self, *, query_film=True):
+    def add_physics(self, *, query_film=True, dictionary_film=False):
         """Attach after strictly loading a baseline, before moving to the GPU."""
         if self.physics_head is not None:
             raise ValueError("Physics head already initialized")
         self.physics_head = PhysicsHead(2 * self.M)
         self.use_physics_head = True
         self.use_query_film = query_film
+        self.use_dictionary_film = dictionary_film
         if query_film:
             self.query_film = nn.ModuleList(
                 QueryFiLM(attention.q_trans.out_features) for attention in self.dt_cross_attention
+            )
+        if dictionary_film:
+            self.dictionary_film = nn.ModuleList(
+                DictionaryFiLM(attention.k.out_features) for attention in self.dt_cross_attention
             )
 
     def _decode_prior(self, z_hat):
@@ -661,8 +676,13 @@ class DCAE(CompressionModel):
         hyper, fields = prior
         context = decoded if self.max_support_slices < 0 else decoded[:self.max_support_slices]
         query = torch.cat([hyper, *context], dim=1)
-        modulation = self.query_film[i](fields) if self.use_query_film and fields is not None else None
-        info = self.dt_cross_attention[i](query, dt, modulation)
+        query_mod = dictionary_mod = None
+        if fields is not None:
+            if self.use_query_film:
+                query_mod = self.query_film[i](fields)
+            if self.use_dictionary_film:
+                dictionary_mod = self.dictionary_film[i](fields["water"])
+        info = self.dt_cross_attention[i](query, dt, query_mod, dictionary_mod)
         support = torch.cat([query, info], dim=1)
         mu = self.cc_mean_transforms[i](support)[:, :, :shape[0], :shape[1]]
         scale = self.cc_scale_transforms[i](support)[:, :, :shape[0], :shape[1]]
@@ -742,6 +762,7 @@ class DCAE(CompressionModel):
         net = cls(
             physics_head=any(k.startswith("physics_head.") for k in weights),
             query_film=any(k.startswith("query_film.") for k in weights),
+            dictionary_film=any(k.startswith("dictionary_film.") for k in weights),
         )
         net.load_state_dict(weights, strict=True)
         return net

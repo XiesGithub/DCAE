@@ -1,4 +1,4 @@
-"""Local optical proxies computed from shared decoded hyperprior features."""
+"""Local and global optical proxies computed from decoded hyperprior features."""
 
 import torch
 from torch import nn
@@ -50,3 +50,18 @@ class QueryFiLM(nn.Module):
         condition = torch.cat([d, fields["transmission"], fields["backscatter"], water], dim=1)
         residual = 0.25 * self.affine(2 * condition - 1).tanh()
         return residual.chunk(2, dim=1)
+
+
+class DictionaryFiLM(nn.Module):
+    """Image-wise K gain, V gain and V bias, shared across dictionary atoms."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.affine = nn.Linear(6, 3 * channels)
+        nn.init.zeros_(self.affine.weight)
+        nn.init.zeros_(self.affine.bias)
+
+    def forward(self, water):
+        # [B, 1, C] per term. A common key bias would cancel in softmax.
+        residual = 0.25 * self.affine(2 * water - 1).tanh()
+        return residual.unsqueeze(1).chunk(3, dim=-1)

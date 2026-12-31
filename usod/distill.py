@@ -1,4 +1,4 @@
-"""Fit only the hyperprior physics head and the optional Query FiLM adapters."""
+"""Fit only the hyperprior physics head and the enabled FiLM adapters."""
 
 import math
 import random
@@ -49,18 +49,23 @@ def build(cfg, device):
     if not cfg["physics_head"] or model.physics_head is not None:
         raise ValueError("Distillation requires a new physics head on an unmodified baseline")
     model.requires_grad_(False)
-    model.add_physics(query_film=cfg["query_film"])
+    model.add_physics(query_film=cfg["query_film"], dictionary_film=cfg.get("dictionary_film", False))
     model.to(device)
     params = [p for p in model.parameters() if p.requires_grad]
-    print(f"Trainable parameters={sum(p.numel() for p in params)}, Query FiLM={cfg['query_film']}")
+    print(f"Trainable parameters={sum(p.numel() for p in params)}, "
+          f"Query FiLM={model.use_query_film}, dictionary FiLM={model.use_dictionary_film}")
     return model, torch.optim.Adam(params, lr=cfg["learning_rate"])
+
+
+def adapters(model):
+    return {name: module for name, module in model.named_children()
+            if name in ("physics_head", "query_film", "dictionary_film")}
 
 
 def train_adapters(model):
     model.eval()
-    model.physics_head.train()
-    if model.query_film is not None:
-        model.query_film.train()
+    for module in adapters(model).values():
+        module.train()
     # Preserve S01's noisy y likelihood for differentiable mean estimation.
     # z and decoded y context remain rounded. No entropy parameters are trained.
     model.gaussian_conditional.train()
@@ -120,9 +125,8 @@ def fit(cfg, out, groups, cache):
         state = torch.load(latest, map_location="cpu", weights_only=True, mmap=True)
         if state["config"] != cfg:
             raise ValueError("Configuration changed on resume")
-        model.physics_head.load_state_dict(state["physics_head"])
-        if model.query_film is not None:
-            model.query_film.load_state_dict(state["query_film"])
+        for name, module in adapters(model).items():
+            module.load_state_dict(state[name])
         optimizer.load_state_dict(state["optimizer"])
         schedule.load_state_dict(state["lr_scheduler"])
         history, best_loss = state["history"], state["best_loss"]
@@ -168,8 +172,8 @@ def fit(cfg, out, groups, cache):
             print(f"Best selection RD={best_loss:.8f} at epoch {epoch}")
         save(latest, dict(
             config=cfg, history=history, best_loss=best_loss, optimizer=optimizer.state_dict(),
-            lr_scheduler=schedule.state_dict(), physics_head=model.physics_head.state_dict(),
-            query_film=model.query_film.state_dict() if model.query_film is not None else None,
+            lr_scheduler=schedule.state_dict(),
+            **{name: module.state_dict() for name, module in adapters(model).items()},
         ))
         write_json(out / "history.json", history)
     return min(history, key=lambda r: r["selection"]["loss"])

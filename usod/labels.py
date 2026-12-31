@@ -58,7 +58,7 @@ def water_targets(rgb, distance):
     return np.concatenate([(beta - 0.25) / 2.25, ambient]).astype(np.float32)
 
 
-def prepare_one(path, cache):
+def prepare_one(path, cache, read_only=False):
     depth = path.parent.parent / "depths" / path.name
     label = cache / (path.stem + ".npz")
     digest = hashlib.sha256(path.read_bytes() + depth.read_bytes()).hexdigest()
@@ -67,6 +67,8 @@ def prepare_one(path, cache):
             if data["source"].item() != digest:
                 raise ValueError(f"Source changed for {label}")
             return None if "invalid_depth" in data else data["water"]
+    if read_only:
+        raise FileNotFoundError(label)
     with Image.open(depth) as image:
         distance = relative_distance(np.asarray(image))
     with Image.open(path) as image:
@@ -84,8 +86,9 @@ def prepare_one(path, cache):
     return water
 
 
-def prepare(paths, cache, workers):
-    cache.mkdir(parents=True, exist_ok=True)
+def prepare(paths, cache, workers, *, read_only=False):
+    if not read_only:
+        cache.mkdir(parents=True, exist_ok=True)
     manifest = cache / "manifest.json"
     identity = dict(
         recipe="USOD-DPT-v1", count=len(paths),
@@ -93,13 +96,14 @@ def prepare(paths, cache, workers):
         distance="uint8 / 255, near=0, far=1",
         water=["beta_R_norm", "beta_G_norm", "beta_B_norm", "A_R", "A_G", "A_B"],
     )
-    if manifest.exists():
+    if read_only or manifest.exists():
         saved = json.loads(manifest.read_text(encoding="utf-8"))
         if any(saved[k] != v for k, v in identity.items()):
             raise ValueError("Incompatible pseudo-label cache")
     with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
         targets, invalid = [], []
-        for i, water in enumerate(pool.map(partial(prepare_one, cache=cache), paths, chunksize=8), 1):
+        process = partial(prepare_one, cache=cache, read_only=read_only)
+        for i, water in enumerate(pool.map(process, paths, chunksize=8), 1):
             if water is None:
                 invalid.append(paths[i - 1].name)
             else:
@@ -108,6 +112,11 @@ def prepare(paths, cache, workers):
                 print(f"Offline labels {i}/{len(paths)}")
     identity.update(invalid_depth=invalid, mean=np.mean(targets, axis=0).tolist(),
                     std=np.std(targets, axis=0).tolist())
+    if read_only:
+        if saved != identity:
+            raise ValueError("Pseudo-label statistics changed")
+        print("Verified read-only cache", identity)
+        return
     tmp = manifest.with_suffix(".tmp")
     tmp.write_text(json.dumps(identity, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     tmp.replace(manifest)
