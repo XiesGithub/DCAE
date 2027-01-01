@@ -13,6 +13,7 @@ while (($#)); do
         --s04) module=usod.s04; default_out=runs/usod_0067/S04; shift ;;
         --s05) module=usod.s05; default_out=runs/usod_0067/S05; shift ;;
         --s06) module=usod.s06; default_out=runs/usod_0067/S06; shift ;;
+        --epochs-study) module=usod.epochs; default_out=runs/usod_0067/S06/epochs; shift ;;
         --out) out="${2:?missing --out directory}"; shift 2 ;;
         *) args+=("$1"); shift ;;
     esac
@@ -26,8 +27,8 @@ date -Is
 source "${CONDA_BASE:-$HOME/anaconda3}/etc/profile.d/conda.sh"
 conda activate DCAE
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THREADS=1
-if [[ "$module" == usod.s06 ]]; then
-    # The S06 gate chooses a GPU after upstream evaluation, before importing torch.
+if [[ "$module" == usod.s06 || "$module" == usod.epochs ]]; then
+    # Choose a GPU after upstream evaluation, before importing torch.
     export CUDA_VISIBLE_DEVICES="${GPU:-auto}"
 fi
 # This environment ships a compatible NumPy wheel alongside site-packages.

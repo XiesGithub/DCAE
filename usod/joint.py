@@ -2,6 +2,7 @@
 
 import math
 import random
+import shutil
 import time
 from pathlib import Path
 
@@ -144,13 +145,24 @@ def training_mode():
     torch.backends.cuda.matmul.allow_tf32 = False
 
 
-def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None):
+def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None, extend_from=None):
     training_mode()
     out.mkdir(parents=True, exist_ok=True)
     latest = out / "latest.pth"
     switches = cfg["arms"][arm]
     state = read_checkpoint(latest) if latest.exists() else None
-    if state and (state["config"] != cfg or state["arm"] != arm):
+    extending = state is None and extend_from is not None
+    if extending:
+        # Import a completed run once. Future resumes use only the local state.
+        state = read_checkpoint(extend_from / "latest.pth")
+        end = state["epoch"]
+        if (not 0 < end < cfg["epochs"] or len(state["history"]) != end
+                or state["config"] != dict(cfg, epochs=end) or state["arm"] != arm):
+            raise ValueError("Only the epoch budget can change for a continuation")
+        tmp = out / "best.tmp"
+        shutil.copyfile(extend_from / "best.pth", tmp)
+        tmp.replace(out / "best.pth")
+    elif state and (state["config"] != cfg or state["arm"] != arm):
         raise ValueError("Different run or configuration")
     model = (DCAE.from_state_dict(state["state_dict"]) if state else initialize(cfg, **switches)).cuda()
     main, aux = optimizers(model, cfg)
@@ -159,6 +171,8 @@ def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None):
     if not 1 <= select_from <= cfg["epochs"]:
         raise ValueError("Invalid first selection epoch")
     if state:
+        if [g["name"] for g in main.param_groups] != [g["name"] for g in state["optimizer"]["param_groups"]]:
+            raise ValueError("Checkpoint optimizer group order differs from model")
         main.load_state_dict(state["optimizer"])
         aux.load_state_dict(state["aux_optimizer"])
         history = state["history"]
@@ -183,7 +197,8 @@ def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None):
         training = loader(cfg, groups["train"], True)
     selection = loader(cfg, groups["selection"], False)
     criterion = RateDistortionLoss(lmbda=cfg["lmbda"]).cuda()
-    for epoch in range(len(history) + 1, cfg["epochs"] + 1):
+    first_epoch = len(history) + 1
+    for epoch in range(first_epoch, cfg["epochs"] + 1):
         seed = cfg["seed"] + epoch
         random.seed(seed)
         np.random.seed(seed)
@@ -213,7 +228,7 @@ def fit(cfg, out, groups, arm, on_start, *, initialize=build, transition=None):
                 print(f"{arm} epoch={epoch} batch={i}/{len(training)} "
                       f"elapsed={time.monotonic()-start:.1f}s "
                       f"peak_GiB={torch.cuda.max_memory_allocated()/2**30:.2f} {stats}")
-            if i == 1 and epoch == 1 and arm != "control":
+            if i == 1 and epoch == first_epoch and (extending or epoch == 1) and arm != "control":
                 torch.cuda.synchronize()
                 on_start(len(training))
         metrics = validate(model, criterion, selection)
