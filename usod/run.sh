@@ -6,8 +6,10 @@ out=
 module=usod.run
 default_out=runs/usod_0067/S01
 args=()
+e01=false
 while (($#)); do
     case "$1" in
+        --e01) module=usod.e01; default_out=runs/usod_0067/E01; e01=true; shift ;;
         --s02) module=usod.s02; default_out=runs/usod_0067/S02; shift ;;
         --s03) module=usod.s02; default_out=runs/usod_0067/S03; args+=(--config usod/s03.json); shift ;;
         --s04) module=usod.s04; default_out=runs/usod_0067/S04; shift ;;
@@ -19,6 +21,13 @@ while (($#)); do
     esac
 done
 out="${out:-$default_out}"
+if $e01; then
+    # Guard the log and lock before opening either one.
+    if [[ "$module" != usod.e01 || "$(realpath -m "$out")" != "$PWD/runs/usod_0067/E01" ]]; then
+        echo "E01 requires its own output directory" >&2
+        exit 1
+    fi
+fi
 mkdir -p "$out"
 exec 9>"$out/run.lock"
 flock -n 9 || { echo "Already running in $out" >&2; exit 1; }
@@ -27,7 +36,7 @@ date -Is
 source "${CONDA_BASE:-$HOME/anaconda3}/etc/profile.d/conda.sh"
 conda activate DCAE
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THREADS=1
-if [[ "$module" == usod.s06 || "$module" == usod.epochs ]]; then
+if [[ "$module" == usod.s06 || "$module" == usod.epochs || "$module" == usod.e01 ]]; then
     # Choose a GPU after upstream evaluation, before importing torch.
     export CUDA_VISIBLE_DEVICES="${GPU:-auto}"
 fi

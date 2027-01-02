@@ -689,7 +689,9 @@ class DCAE(CompressionModel):
 
     def _decode_prior(self, z_hat):
         hyper = torch.cat([self.h_z_s1(z_hat), self.h_z_s2(z_hat)], dim=1)
-        fields = self.physics_head(hyper) if self.use_physics_head else None
+        # Keep the direct RD path through hyper. The physics branch may read
+        # decoded features but must not train the prior on teacher targets.
+        fields = self.physics_head(hyper.detach()) if self.use_physics_head else None
         return hyper, fields
 
     def _slice_parameters(self, i, prior, decoded, dt, shape):
@@ -722,10 +724,12 @@ class DCAE(CompressionModel):
         y_shape = y.shape[2:]
         
         z = self.h_a(y)
-        _, z_likelihoods = self.entropy_bottleneck(z)
-        z_offset = self.entropy_bottleneck._get_medians()
-        z_tmp = z - z_offset
-        z_hat = ste_round(z_tmp) + z_offset
+        z_hat, z_likelihoods = self.entropy_bottleneck(z)
+        # In eval mode reuse CompressAI's discrete reconstruction. In training
+        # only the likelihoods use noise, the context still uses STE rounding.
+        if self.entropy_bottleneck.training:
+            z_offset = self.entropy_bottleneck._get_medians()
+            z_hat = ste_round(z - z_offset) + z_offset
         
         prior = self._decode_prior(z_hat)
 
@@ -738,9 +742,10 @@ class DCAE(CompressionModel):
             support, mu, scale = self._slice_parameters(slice_index, prior, y_hat_slices, dt, y_shape)
             mu_list.append(mu)
             scale_list.append(scale)
-            _, y_slice_likelihood = self.gaussian_conditional(y_slice, scale, mu)
+            y_hat_slice, y_slice_likelihood = self.gaussian_conditional(y_slice, scale, mu)
             y_likelihood.append(y_slice_likelihood)
-            y_hat_slice = ste_round(y_slice - mu) + mu
+            if self.gaussian_conditional.training:
+                y_hat_slice = ste_round(y_slice - mu) + mu
 
             lrp_support = torch.cat([support, y_hat_slice], dim=1)
             lrp = self.lrp_transforms[slice_index](lrp_support)
