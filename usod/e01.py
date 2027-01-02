@@ -1,10 +1,14 @@
 """E01 paired fine-tuning. Lock both holdout winners before any valid inference."""
 
 import argparse
+import multiprocessing
 import os
 import shutil
 import subprocess
+import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -40,16 +44,20 @@ def choose(samples, requested, min_free):
                    key=lambda d: (-d["free_mib"], d["temp_c"], d["utilization"]))
 
 
-def select_gpu(out, cfg, wait):
+def select_gpu(out, cfg, wait, exclude=None):
     requested = os.environ.get("CUDA_VISIBLE_DEVICES", "auto")
     while True:
         samples = [survey()]
-        if requested not in ("auto", *(str(d["index"]) for d in samples[0])):
+        indexes = {str(d["index"]) for d in samples[0]}
+        if exclude is not None and (exclude not in indexes or exclude == requested or len(indexes) < 2):
+            raise ValueError("Need two distinct devices for --tri-gpu")
+        if requested != "auto" and requested not in indexes:
             raise ValueError(f"Unknown device {requested}")
         for _ in range(4):
             time.sleep(1)
             samples.append(survey())
-        selected = choose(samples, requested, cfg["gpu_min_free_mib"])
+        available = [[d for d in row if str(d["index"]) != exclude] for row in samples]
+        selected = choose(available, requested, cfg["gpu_min_free_mib"])
         print("GPU survey", samples[-1], "selected", selected)
         if selected:
             os.environ["CUDA_VISIBLE_DEVICES"] = str(selected["index"])
@@ -113,11 +121,42 @@ def verify_pair(cfg, histories):
                 raise ValueError("Adam counts do not match the E01 budget")
 
 
-def study(cfg, out, groups, send):
+def setup_device(folder, cfg):
+    import torch
+    from usod.run import environment
+
+    torch.set_num_threads(1)
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError("Each E01 process needs exactly one visible GPU")
+    limit = cfg["allocator_limit_gib"] * 2**30
+    torch.cuda.set_per_process_memory_fraction(limit / torch.cuda.get_device_properties(0).total_memory)
+    target = folder / "environment.json"
+    write_json(folder / "resume_environment.json" if target.exists() else target, environment())
+
+
+def prepare_worker(folder, cfg, train, selection, device, wait):
+    """Spawned before importing torch in this process. Never share CUDA contexts."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "run.log").open("a") as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+    sys.stdout.reconfigure(line_buffering=True)
+    os.environ["CUDA_VISIBLE_DEVICES"] = device
+    status(folder, "gpu")
+    select_gpu(folder, cfg, wait)
+    setup_device(folder, cfg)
+    from usod.check_e01 import preflight
+
+    status(folder, "preflight")
+    _, checks = preflight(cfg, train, selection, folder / "checks", fixed=True)
+    write_json(folder / "preflight.json", checks)
+    status(folder, "checked")
+    return checks["tri"]["initial"]
+
+
+def train_arm(cfg, out, arm, train, selection, log, send=None):
     import torch
     from usod.e01_train import ARMS, fit
-    from usod.e01_eval import evaluate
-    from usod.e01_report import generate
 
     def on_start(arm, steps):
         if arm == ARMS[0]:
@@ -126,26 +165,62 @@ def study(cfg, out, groups, send):
                  f"对照首步成功。每组 {cfg['epochs']} 轮，每轮 {steps} 步，"
                  f"批量 {cfg['batch_size']} × 累积 {cfg['grad_accum']}。")
 
+    status(log, "training_" + arm)
+    torch.cuda.empty_cache()
+    history = fit(cfg, out / arm, arm, train, selection, on_start)
+    torch.cuda.empty_cache()
+    status(log, "selection_" + arm)
+    choice = lock_best(cfg, out / arm, history, selection)
+    torch.cuda.empty_cache()
+    status(log, "locked_" + arm)
+    return history, choice
+
+
+def valid_models(cfg, out, paths, checkpoints, log):
+    import torch
+    from usod.e01_eval import evaluate
+
+    if not (out / "choices.json").is_file():
+        raise ValueError("Missing paired selection lock")
+    for key, checkpoint in checkpoints:
+        status(log, "valid_" + key)
+        torch.cuda.empty_cache()
+        evaluate(checkpoint, paths, out / "valid" / key, cfg)
+    torch.cuda.empty_cache()
+    status(log, "valid_complete")
+
+
+def study(cfg, out, groups, send, pool=None):
+    from usod.e01_train import ARMS
+    from usod.e01_report import generate
+
     histories, choices = {}, {}
-    for arm in ARMS:
-        status(out, "training_" + arm)
-        torch.cuda.empty_cache()
-        histories[arm] = fit(cfg, out / arm, arm, groups["train"], groups["selection"], on_start)
-        torch.cuda.empty_cache()
-        status(out, "selection_" + arm)
-        choices[arm] = lock_best(cfg, out / arm, histories[arm], groups["selection"])
+    control, tri = ARMS
+    worker = out / "worker_tri"
+    paths = groups["train"], groups["selection"]
+    if pool:
+        other = pool.submit(train_arm, cfg, out, tri, *paths, worker)
+    histories[control], choices[control] = train_arm(cfg, out, control, *paths, out, send)
+    if pool:
+        status(out, "waiting_" + tri)
+        histories[tri], choices[tri] = other.result()
+    else:
+        histories[tri], choices[tri] = train_arm(cfg, out, tri, *paths, out)
     verify_pair(cfg, histories)
     lock = out / "choices.json"
     if lock.exists() and read(lock) != choices:
         raise ValueError("Locked selections differ")
     write_json(lock, choices)
 
-    checkpoints = {"S01": Path(cfg["checkpoint"]), "S06_e14": Path(cfg["s06_checkpoint"])}
-    checkpoints.update({arm: out / arm / "best.pth" for arm in ARMS})
-    for key, checkpoint in checkpoints.items():
-        status(out, "valid_" + key)
-        torch.cuda.empty_cache()
-        evaluate(checkpoint, groups["valid"], out / "valid" / key, cfg)
+    first = [("S01", Path(cfg["checkpoint"])), (control, out / control / "best.pth")]
+    second = [("S06_e14", Path(cfg["s06_checkpoint"])), (tri, out / tri / "best.pth")]
+    if pool:
+        other = pool.submit(valid_models, cfg, out, groups["valid"], second, worker)
+        valid_models(cfg, out, groups["valid"], first, out)
+        status(out, "waiting_valid_worker")
+        other.result()
+    else:
+        valid_models(cfg, out, groups["valid"], first + second, out)
     status(out, "comparison")
     report = generate(out, cfg)
     diff = report["comparisons"]["E01_tri_v1 - E01_control"]
@@ -178,18 +253,9 @@ def run(args):
         from usod.e01_data import prepare
         groups = prepare(cfg, out)
         status(out, "gpu")
-        select_gpu(out, cfg, args.wait)
-
-        import torch
+        select_gpu(out, cfg, args.wait, exclude=args.tri_gpu)
+        setup_device(out, cfg)
         from usod.check_e01 import preflight
-        from usod.run import environment
-        torch.set_num_threads(1)
-        if torch.cuda.device_count() != 1:
-            raise RuntimeError("E01 requires exactly one visible GPU")
-        limit = cfg["allocator_limit_gib"] * 2**30
-        torch.cuda.set_per_process_memory_fraction(limit / torch.cuda.get_device_properties(0).total_memory)
-        write_json(out / ("resume_environment.json" if (out / "environment.json").exists()
-                          else "environment.json"), environment())
         status(out, "preflight")
         config = out / "config.json"
         fixed = config.exists()
@@ -202,10 +268,19 @@ def run(args):
         cfg, checks = preflight(cfg, groups["train"], groups["selection"], out / "checks", fixed=fixed)
         write_json(config, cfg)
         write_json(out / "preflight.json", checks)
-        if args.check_only:
-            status(out, "checked")
-            return
-        study(cfg, out, groups, send)
+        # One coordinator owns run.lock and the only transition to valid.
+        with (ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+              if args.tri_gpu is not None else nullcontext()) as pool:
+            if pool:
+                status(out, "worker_preflight")
+                probe = pool.submit(prepare_worker, out / "worker_tri", cfg, groups["train"],
+                                    groups["selection"], args.tri_gpu, args.wait)
+                if probe.result() != checks["control"]["initial"]:
+                    raise ValueError("Different initial full-frame scores across GPUs")
+            if args.check_only:
+                status(out, "checked")
+                return
+            study(cfg, out, groups, send, pool)
     except Exception as exc:
         stage = read(out / "status.json")["stage"]
         status(out, "failed_" + stage)
@@ -216,6 +291,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--tri-gpu", help="Separate GPU index for E01_tri_v1 and its valid pair")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--bark", action="store_true")

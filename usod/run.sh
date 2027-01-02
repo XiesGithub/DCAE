@@ -40,6 +40,10 @@ if [[ "$module" == usod.s06 || "$module" == usod.epochs || "$module" == usod.e01
     # Choose a GPU after upstream evaluation, before importing torch.
     export CUDA_VISIBLE_DEVICES="${GPU:-auto}"
 fi
+if [[ "$module" == usod.e01 ]]; then
+    # Avoid stranding free fragments when alternating crops and padded frames.
+    export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+fi
 # This environment ships a compatible NumPy wheel alongside site-packages.
 if [[ -d "$CONDA_PREFIX/lib/dcae-runtime" ]]; then
     export PYTHONPATH="$CONDA_PREFIX/lib/dcae-runtime${PYTHONPATH:+:$PYTHONPATH}"

@@ -86,3 +86,49 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(evaluate.call_count, 3)
             self.assertEqual(choice["best_epoch"], 3)
             self.assertEqual((folder / "best.pth").read_bytes(), bytes([3]))
+
+    def test_distinct_gpus(self):
+        from usod.e01 import select_gpu
+        devices = [dict(index=i, free_mib=32768, utilization=10, temp_c=65) for i in (0, 1)]
+        with patch("usod.e01.survey", return_value=devices), patch("usod.e01.time.sleep"), \
+                patch("usod.e01.write_json"), patch.dict("os.environ", CUDA_VISIBLE_DEVICES="0"):
+            with self.assertRaisesRegex(ValueError, "distinct devices"):
+                select_gpu(Path(), self.cfg, False, exclude="0")
+            with patch.dict("os.environ", CUDA_VISIBLE_DEVICES="auto") as env:
+                select_gpu(Path(), self.cfg, False, exclude="0")
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1")
+
+    def test_parallel_barrier(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from usod.e01 import study
+        from usod.e01_train import ARMS
+
+        root = Path("runs/usod_0067/E01")
+        root.mkdir(parents=True, exist_ok=True)
+        barrier = Barrier(2, timeout=10)
+        groups = dict(train=["train"], selection=["holdout"], valid=["valid"])
+        valid = []
+
+        def train(cfg, out, arm, train, selection, log, send=None):
+            self.assertEqual((train, selection), (["train"], ["holdout"]))
+            self.assertFalse((out / "choices.json").exists())
+            barrier.wait()
+            return [dict(steps=974, total_steps=974, adam_steps={"backbone": 974},
+                         lr_sha256="paired")], dict(best_epoch=1)
+
+        def measure(cfg, out, paths, checkpoints, log):
+            self.assertEqual(set(read(out / "choices.json")), set(ARMS))
+            self.assertEqual(paths, ["valid"])
+            barrier.wait()
+            valid.extend(k for k, _ in checkpoints)
+
+        pair = {"delta": {"rd": 0.0}, "ci95": {"rd": [-.001, .001]}}
+        result = {"comparisons": {"E01_tri_v1 - E01_control": pair}}
+        with tempfile.TemporaryDirectory(dir=root) as tmp, ThreadPoolExecutor(max_workers=1) as pool, \
+                patch("usod.e01.train_arm", side_effect=train), \
+                patch("usod.e01.valid_models", side_effect=measure), \
+                patch("usod.e01_report.generate", return_value=result):
+            study(dict(self.cfg, epochs=1), Path(tmp), groups, lambda *args: None, pool)
+            self.assertCountEqual(valid, ["S01", "S06_e14", *ARMS])
+            self.assertEqual(read(Path(tmp) / "status.json")["stage"], "complete")
